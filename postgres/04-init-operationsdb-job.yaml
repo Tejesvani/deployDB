@@ -1,0 +1,129 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: init-operationsdb
+  namespace: tej-project
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: HookSucceeded
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: init
+          image: docker.io/library/postgres:15
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PGHOST
+              value: "pg-primary.tej-project.svc"
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: pg-pguser-app
+                  key: user
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pg-pguser-app
+                  key: password
+            - name: PGDATABASE
+              value: "sampledb"
+            - name: PGSSLMODE
+              value: "require"
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          command: ["/bin/sh","-lc"]
+          args:
+            - |
+              set -euo pipefail
+
+              echo "Waiting for Postgres..."
+              for i in $(seq 1 60); do
+                if psql -v ON_ERROR_STOP=1 -c "SELECT 1" >/dev/null 2>&1; then
+                  echo "Postgres is up"
+                  break
+                fi
+                sleep 2
+              done
+
+              echo "Create operationsdb if needed..."
+              DB_EXISTS="$(psql -tA -c "SELECT 1 FROM pg_database WHERE datname='operationsdb';" || true)"
+              if [ "$DB_EXISTS" != "1" ]; then
+                echo "operationsdb not found, creating..."
+                createdb operationsdb
+              else
+                echo "operationsdb already exists"
+              fi
+
+              echo "Create schema objects..."
+              psql -v ON_ERROR_STOP=1 -d operationsdb <<'SQL'
+
+              -- Transactions
+              create table if not exists transactions (
+                transaction_id      text primary key,
+                transaction_type    text not null,
+                transaction_version text not null,
+                status              text not null,
+                correlation_id      text,
+                correlation_keys    jsonb not null default '{}'::jsonb,
+                attributes          jsonb not null default '{}'::jsonb,
+                payload             jsonb,
+                created_at          timestamptz not null default now(),
+                created_by          text,
+                updated_at          timestamptz not null default now()
+              );
+
+              create index if not exists idx_transactions_type on transactions(transaction_type);
+              create index if not exists idx_transactions_created_at on transactions(created_at);
+              create index if not exists idx_transactions_corr_keys_gin on transactions using gin(correlation_keys);
+
+              -- Media objects
+              create table if not exists media_objects (
+                media_id        text primary key,
+                transaction_id  text not null references transactions(transaction_id) on delete cascade,
+                media_type      text not null,
+                content_type    text not null,
+                file_name       text,
+                size_bytes      bigint,
+                sha256          text,
+                object_uri      text,
+                status          text not null default 'PENDING', -- PENDING, STORED, QUARANTINED
+                created_at      timestamptz not null default now(),
+                updated_at      timestamptz not null default now()
+              );
+
+              create index if not exists idx_media_transaction_id on media_objects(transaction_id);
+
+              -- OPTIONAL: seed data (safe to re-run)
+              insert into transactions (
+                transaction_id, transaction_type, transaction_version, status,
+                correlation_id, correlation_keys, attributes, payload, created_by
+              ) values (
+                'txn_001', 'PAYMENT', 'v1', 'NEW',
+                'corr_abc',
+                '{"order_id":"ord_123","customer_id":"cust_9"}',
+                '{"source":"api","priority":"high"}',
+                '{"amount":125.75,"currency":"USD"}',
+                'system'
+              ) on conflict (transaction_id) do nothing;
+
+              insert into media_objects (
+                media_id, transaction_id, media_type, content_type, file_name,
+                size_bytes, sha256, object_uri, status
+              ) values (
+                'med_001', 'txn_001', 'RECEIPT', 'application/pdf', 'receipt.pdf',
+                48312, 'deadbeef...', 's3://bucket/receipts/receipt.pdf', 'STORED'
+              ) on conflict (media_id) do nothing;
+
+              -- quick verification
+              select 'transactions' as table, count(*) as rows from transactions
+              union all
+              select 'media_objects' as table, count(*) as rows from media_objects;
+
+              SQL

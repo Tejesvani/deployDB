@@ -1,0 +1,3 @@
+resources:
+  - app-operator.yaml
+  - app-postgres.yaml

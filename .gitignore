@@ -1,0 +1,16 @@
+# Kubernetes credentials
+.kube/
+kubeconfig*
+*.kubeconfig
+
+# Secrets exports
+*secret*.yaml
+secrets.yaml
+secret.yaml
+
+# Env files
+.env
+*.env
+
+# Logs
+*.log
